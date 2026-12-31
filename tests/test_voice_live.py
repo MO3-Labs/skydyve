@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from skydyve import installer
-from skydyve.acp_client import AcpClient, split_sentences
+from skydyve.acp_client import AcpClient, AcpError, split_sentences
 from skydyve.voice import VoiceManager, detect_tts_backends, synthesize_and_play
 from skydyve.voice_bridge import AgentVoiceBridge
 
@@ -65,6 +65,31 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"models": {"currentModelId": "fake-model"}}})
     elif method == "session/prompt":
         sid = params.get("sessionId")
+        if mode == "noisy":
+            sys.stdout.write("\n   \n")
+            sys.stdout.write("{not valid json\n")
+            sys.stdout.write("[1, 2, 3]\n")
+            sys.stdout.write('{"jsonrpc":"2.0","method":"session/update","params":\n')
+            sys.stdout.flush()
+            partial = json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered!"}},
+            }}) + "\n"
+            mid = len(partial) // 2
+            sys.stdout.write(partial[:mid])
+            sys.stdout.flush()
+            time.sleep(0.02)
+            sys.stdout.write(partial[mid:])
+            sys.stdout.flush()
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
+        if mode == "crash":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Partial"}},
+            }})
+            sys.stdout.flush()
+            sys.exit(42)
         if mode == "permission":
             send({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {
                 "sessionId": sid,
@@ -214,6 +239,46 @@ class TestAcpClient(unittest.TestCase):
             entries = _read_log(log)
             self.assertTrue(any(e.get("method") == "session/cancel" for e in entries))
 
+    def test_acp_ignores_malformed_blank_and_partial_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _write_fake_acp(root)
+            log = root / "acp.log"
+            with patch.dict(os.environ, {"FAKE_ACP_LOG": str(log), "FAKE_ACP_MODE": "noisy"}, clear=False):
+                client = AcpClient(
+                    "agy",
+                    which=lambda name: str(script) if name == "agy" else None,
+                    cwd=root,
+                )
+                client.start()
+                deltas: list[str] = []
+                res = client.prompt("noisy reply", on_text_delta=deltas.append)
+                still_running = client.running
+                client.close()
+            self.assertTrue(still_running)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["reply"], "Recovered!")
+            self.assertEqual(deltas, ["Recovered!"])
+
+    def test_acp_rejects_pending_request_when_subprocess_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _write_fake_acp(root)
+            log = root / "acp.log"
+            with patch.dict(os.environ, {"FAKE_ACP_LOG": str(log), "FAKE_ACP_MODE": "crash"}, clear=False):
+                client = AcpClient(
+                    "agy",
+                    which=lambda name: str(script) if name == "agy" else None,
+                    cwd=root,
+                    prompt_timeout=5.0,
+                )
+                client.start()
+                with self.assertRaises(AcpError) as ctx:
+                    client.prompt("trigger crash")
+                client.close()
+            msg = str(ctx.exception).lower()
+            self.assertTrue("exited" in msg or "closed" in msg, f"unexpected error: {ctx.exception}")
+
 
 class _FakeLiveClient:
     def __init__(self, response: str = "Hi there. All set.", *, supports_audio: bool = True, chunk: bool = True) -> None:
@@ -341,6 +406,42 @@ class TestBridgeLiveVoice(unittest.TestCase):
             # Follow-up wording avoids wake-word gating.
             self.assertIn("push-to-talk or active follow-up", fake.last_prompt.lower())
             self.assertIn("No wake here.", res[0][3])
+
+    def test_bridge_backs_off_after_failed_acp_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = AgentVoiceBridge(
+                mode="agy",
+                secrets_path=root / "sec.json",
+                conversation_path=root / "conv.id",
+                which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+                enable_live=True,
+            )
+            attempts = 0
+
+            class _FailingClient:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.running = False
+                    self.session_id = None
+
+                def start(self, **_kwargs):
+                    nonlocal attempts
+                    attempts += 1
+                    raise AcpError("boom on start")
+
+                def close(self) -> None:
+                    pass
+
+            with patch("skydyve.voice_bridge.AcpClient", _FailingClient):
+                with self.assertRaises(AcpError) as first:
+                    bridge._get_live_client("agy")
+                self.assertIn("boom on start", str(first.exception))
+                self.assertEqual(attempts, 1)
+
+                with self.assertRaises(AcpError) as second:
+                    bridge._get_live_client("agy")
+                self.assertIn("backing off", str(second.exception))
+                self.assertEqual(attempts, 1)
 
 
 class TestVoiceLiveStreamingAndFollowUp(unittest.TestCase):
